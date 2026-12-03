@@ -1,0 +1,1 @@
+{"description":"映匣 TMDB 全球影视发现：仅提供影视元数据的苹果 CMS V10 / TVBox 推荐源（无播放地址）","engines":{"node":">=18"},"name":"yingxia-tmdb","private":true,"scripts":{"dev":"node server-local.js","test":"node --test tests/*.test.js"},"version":"1.0.0"}
