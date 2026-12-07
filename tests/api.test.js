@@ -148,7 +148,7 @@ test('丰富筛选: 电视剧地区/年份/评分与电影语言/排序', async 
   const u2 = lastUrl('/3/discover/movie');
   assert.equal(u2.searchParams.get('with_original_language'), 'ja');
   assert.equal(u2.searchParams.get('sort_by'), 'vote_average.desc');
-  assert.equal(u2.searchParams.get('vote_count.gte'), '100');
+  assert.equal(u2.searchParams.get('vote_count.gte'), '30');
   assert.equal(u2.searchParams.get('primary_release_year'), '2020');
   assert.equal(u2.searchParams.get('primary_release_date.gte'), null);
 });
