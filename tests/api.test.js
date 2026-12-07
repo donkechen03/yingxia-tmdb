@@ -84,6 +84,9 @@ test('ac=list: 返回 8 个分类和默认列表', async () => {
   const body = await get('/api.php/provide/vod/?ac=list');
   assert.equal(body.code, 1);
   assert.equal(body.class.length, 8);
+  // 映匣从响应顶层 filters 读取栏目筛选项（tvbox-silicon 的 home answer 解析）。
+  assert.ok(body.filters['7'].some(f => f.key === 'genre'), '热门电视剧应有类型筛选');
+  assert.ok(body.filters['8'].some(f => f.key === 'year'), '年度电影应有年份筛选');
   assert.equal(body.list.length, 1);
   assert.equal(body.list[0].vod_id, 'm603');
   assert.equal(body.list[0].vod_pic, 'https://image.tmdb.org/t/p/w500/abc.jpg');
@@ -118,6 +121,14 @@ test('年度电影分类: ext 年份筛选生效', async () => {
   const u = lastUrl('/3/discover/movie');
   assert.equal(u.searchParams.get('primary_release_year'), '2024');
   assert.equal(u.searchParams.get('with_genres'), '28');
+});
+
+test('电视剧分类: 映匣 f 参数类型筛选生效', async () => {
+  requestedUrls.length = 0;
+  const f = encodeURIComponent(JSON.stringify({ genre: '10765' }));
+  await get(`/api.php/provide/vod/?ac=detail&t=7&pg=1&f=${f}`);
+  const u = lastUrl('/3/discover/tv');
+  assert.equal(u.searchParams.get('with_genres'), '10765');
 });
 
 test('搜索: 电影电视剧合并且过滤人物', async () => {
