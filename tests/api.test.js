@@ -131,6 +131,27 @@ test('电视剧分类: 映匣 f 参数类型筛选生效', async () => {
   assert.equal(u.searchParams.get('with_genres'), '10765');
 });
 
+test('丰富筛选: 电视剧地区/年份/评分与电影语言/排序', async () => {
+  requestedUrls.length = 0;
+  const f1 = encodeURIComponent(JSON.stringify({ origin: 'JP', year: '2023', rating: '8' }));
+  await get(`/api.php/provide/vod/?ac=detail&t=6&pg=1&f=${f1}`);
+  const u1 = lastUrl('/3/discover/tv');
+  assert.equal(u1.searchParams.get('with_origin_country'), 'JP');
+  assert.equal(u1.searchParams.get('first_air_date_year'), '2023');
+  assert.equal(u1.searchParams.get('first_air_date.gte'), null);
+  assert.equal(u1.searchParams.get('vote_average.gte'), '8');
+  assert.equal(u1.searchParams.get('vote_count.gte'), '30');
+
+  requestedUrls.length = 0;
+  const f2 = encodeURIComponent(JSON.stringify({ origin: 'ja', sort: 'rating', year: '2020' }));
+  await get(`/api.php/provide/vod/?ac=detail&t=1&pg=1&f=${f2}`);
+  const u2 = lastUrl('/3/discover/movie');
+  assert.equal(u2.searchParams.get('with_original_language'), 'ja');
+  assert.equal(u2.searchParams.get('sort_by'), 'vote_average.desc');
+  assert.equal(u2.searchParams.get('primary_release_year'), '2020');
+  assert.equal(u2.searchParams.get('primary_release_date.gte'), null);
+});
+
 test('搜索: 电影电视剧合并且过滤人物', async () => {
   const body = await get('/api.php/provide/vod/?ac=detail&wd=' + encodeURIComponent('沙丘'));
   assert.equal(body.list.length, 2);
