@@ -1,0 +1,13 @@
+{
+  "sites": [
+    {
+      "key": "7movies",
+      "name": "🎬 7Movies",
+      "type": 3,
+      "api": "https://cdn.jsdelivr.net/gh/donkechen03/yingxia-tmdb@main/public/7movies.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0
+    }
+  ]
+}

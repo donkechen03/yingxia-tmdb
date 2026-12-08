@@ -1,0 +1,13 @@
+{
+  "sites": [
+    {
+      "key": "haiwai",
+      "name": "🌏 海外聚合",
+      "type": 3,
+      "api": "https://cdn.jsdelivr.net/gh/donkechen03/yingxia-tmdb@main/public/haiwai.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0
+    }
+  ]
+}
