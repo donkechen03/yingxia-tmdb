@@ -1,35 +1,39 @@
 # -*- coding: utf-8 -*-
-# 🌏 海外聚合 (Catflix + Movy) spider for TVBox / Yingxia
+# 🌏 海外聚合 (Movy) spider for TVBox / Yingxia
 #
 # Catalog / search / detail metadata come from our own TMDB CMS service
 # (Chinese metadata; the spider runs on the user's phone and holds no TMDB
 # key — season/episode structure comes from the server's /api/haiwai slim
 # endpoint, with the public TMDB mirror used by Movy itself as fallback).
 #
-# Playback: two independent lines per title, both keyed by TMDB id.
-#   - Movy line: first choice is our server-side playlist relay
-#     (/api/movy-play): Movy's signed playlists are bound to the
-#     resolving egress IP, so the server resolves and fetches the
-#     playlists in one call and the phone pulls the unsigned segments
-#     directly. Fallback is the local chain — seed + mvm1 decryption +
-#     the site's own server walk over its 13 original-audio servers
-#     (ported from the reference resolver in
-#     phuanh004/direct-streams-providers). Sequential adaptation: the
-#     reference asks Miami+Boise in parallel and the rest in a sliding
-#     window; a synchronous spider walks in the same order and stops at
-#     the first server that has streams.
-#   - Catflix line: the current catflix.mov is a zstream-style SPA whose
-#     sources API (edge.catflix.mov) is gated by a browser attestation
-#     system (Cap: hashwx WASM proof-of-work + instrumentation) that a
-#     Python spider cannot solve. The line therefore tries the classic
-#     TurboVid embed decryption if a TurboVid embed ever appears on the
-#     watch page, and otherwise falls back to parse=1 sniffing of the
-#     watch page, exactly the fallback the design specifies. It never
-#     fabricates an address.
+# Playback: a single line, Movy, keyed by TMDB id. (v1 also carried a
+# Catflix line; it was removed in v2 — the current catflix.mov gates its
+# sources API behind a browser attestation system (Cap: hashwx WASM
+# proof-of-work + instrumentation) that a Python spider cannot solve,
+# so the line only ever produced failures.)
+#   - First choice is our server-side playlist relay (/api/movy-play):
+#     Movy's signed playlists are bound to the resolving egress IP, so
+#     the server resolves and fetches the playlists in one call and the
+#     phone pulls the unsigned segments directly. The relay call is
+#     retried once before falling back: its failures are usually
+#     transient (seed issuance is rate-limited per egress and recovers
+#     in seconds), while the local chain's streams too often sit on
+#     CDNs that block the phone's proxy exit.
+#   - Fallback is the local chain — seed + mvm1 decryption + the site's
+#     own server walk over its 13 original-audio servers (ported from
+#     the reference resolver in phuanh004/direct-streams-providers),
+#     sharing one seed across the whole walk (see _movy_ask).
+#   - There is deliberately NO sniffing fallback: when both chains
+#     fail, playerContent returns an explicit empty parse=0 result so
+#     the app shows its ordinary failure message. Opening the Movy
+#     watch page in the app's sniffer only ever produced the site's
+#     anti-VPN "Connection blocked" page rendered as if it were a
+#     video.
 #
-# Subtitles: one shared module queries subtitles.vidy.st (the same
-# OpenSubtitles-backed index Movy uses), priority zh -> zt -> en -> zc,
-# a single best track is attached via the playerContent "subt" field.
+# Subtitles: subtitles.vidy.st (the same OpenSubtitles-backed index
+# Movy uses), verified track by track, up to one track per language —
+# Simplified Chinese, Traditional Chinese, English — attached via the
+# playerContent "subs" list (plus "subt" carrying the first track).
 #
 # HLS rules carried over from the 7movies source: master playlists are
 # expanded into per-resolution options; a master with a separate
@@ -83,16 +87,25 @@ MOVY_SERVERS = ['miami', 'boise', 'nashville', 'chicago', 'vegas', 'reno',
                 'oakland', 'seattle', 'phoenix', 'atlanta', 'portland',
                 'austin', 'dallas']
 MOVY_BUDGET_S = 45
-MOVY_SEED_MATURE_S = 11
 MOVY_SEED_WINDOW_S = 7
-
-# ---------------- Catflix ----------------
-CAT_SITE = 'https://catflix.mov'
-CAT_HEADERS = {'User-Agent': BROWSER_UA, 'Referer': CAT_SITE + '/'}
 
 # ---------------- Subtitles ----------------
 SUBS_API = 'https://subtitles.vidy.st/search'
-SUB_LANG_PRIORITY = ['zh', 'zt', 'en', 'zc']
+# Language groups for multi-track subtitles: (output code, index codes
+# in lookup order, display name). Simplified Chinese accepts both the
+# 'zh' and 'zc' codes the index uses.
+SUB_TRACK_DEFS = [
+    ('zh', ('zh', 'zc'), '简体中文'),
+    ('zt', ('zt',), '繁體中文'),
+    ('en', ('en',), 'English'),
+]
+
+
+def _sub_track_label(lang):
+    for code, _codes, label in SUB_TRACK_DEFS:
+        if code == lang:
+            return label
+    return '字幕'
 
 # Our 4 slim categories -> the CMS service's category ids.
 CLASSES = [
@@ -129,11 +142,6 @@ def _classify_stream(url):
     if '.m3u8' in u or 'playlist' in u or '/hls' in u:
         return 'hls'
     return 'file'
-
-
-def _slugify(text):
-    s = re.sub(r'[^a-z0-9]+', '-', (text or '').lower()).strip('-')
-    return s or 'x'
 
 
 # ---------------- mvm1 codec (port of the reference JS implementation) ----
@@ -224,21 +232,6 @@ def _mvm1_decrypt(payload_text, seed, media_id):
         if counter == 1 and bytes(data[:4]) != _MVM1_MAGIC:
             raise ValueError('mvm1 magic mismatch')
     return bytes(data[len(_MVM1_MAGIC):]).decode('utf-8', 'replace')
-
-
-# ---------------- TurboVid decryption (port of sussy-code/providers) ------
-def _turbovid_decrypt(data_hex, key):
-    raw = bytearray()
-    for i in range(0, len(data_hex) - 1, 2):
-        try:
-            raw.append(int(data_hex[i:i + 2], 16))
-        except ValueError:
-            return ''
-    if not key:
-        return ''
-    kb = key.encode('utf-8', 'replace')
-    out = bytes(b ^ kb[i % len(kb)] for i, b in enumerate(raw))
-    return out.decode('utf-8', 'replace')
 
 
 class Spider(BaseSpider):
@@ -389,22 +382,20 @@ class Spider(BaseSpider):
             'vod_area': base.get('vod_area', ''),
             'type_name': '电影' if mtype == 'movie' else '剧集',
         }
-        cf_eps, mv_eps = [], []
+        mv_eps = []
         if mtype == 'movie':
-            cf_eps.append('正片$cf:movie:%s' % mid)
             mv_eps.append('正片$mv:movie:%s' % mid)
         else:
             for (sn, en, name) in self._tv_episodes(mid):
                 label = 'S%s 第%s集' % (sn, en)
                 if name:
                     label += ' ' + name
-                cf_eps.append('%s$cf:tv:%s:%s:%s' % (label, mid, sn, en))
                 mv_eps.append('%s$mv:tv:%s:%s:%s' % (label, mid, sn, en))
-        vod['vod_play_from'] = '$$$'.join(['Catflix', 'Movy'])
-        vod['vod_play_url'] = '$$$'.join(['#'.join(cf_eps), '#'.join(mv_eps)])
+        vod['vod_play_from'] = 'Movy'
+        vod['vod_play_url'] = '#'.join(mv_eps)
         return {'list': [vod]}
 
-    # ---------- subtitles (shared by both lines) ----------
+    # ---------- subtitles ----------
     def _subtitle_downloadable(self, url):
         """Some vidy.st entries are broken server-side (HTTP 500); verify
         a candidate actually serves subtitle text before attaching it."""
@@ -414,13 +405,18 @@ class Spider(BaseSpider):
             return False
         return '-->' in body[:200000]
 
-    def _find_subtitle(self, mtype, mid, season=None, episode=None, extra_lists=None):
-        """Best single subtitle URL from subtitles.vidy.st (plus any
-        subtitle lists embedded in a resolver payload, as a fallback).
-        Per language: trusted entries first (API order otherwise), and
-        the first entry whose download verifies wins; if nothing
-        verifies (e.g. the subtitle host is unreachable), the best
-        unverified candidate is returned rather than none."""
+    def _find_subtitles(self, mtype, mid, season=None, episode=None, extra_lists=None):
+        """Verified subtitle tracks from subtitles.vidy.st (plus any
+        subtitle lists embedded in a resolver payload): up to one
+        track per language group — Simplified Chinese, Traditional
+        Chinese, English — Simplified first, each as
+        {'name', 'url', 'lang'}. Per group: trusted entries first
+        (API order otherwise), candidates verified by actually
+        downloading them; unverified tracks are never attached just
+        to fill the list. Only when NO group yields a verified track
+        does the best unverified candidate come back as a single
+        fallback track (the subtitle host being unreachable should
+        not mean no subtitles at all)."""
         candidates = []
         try:
             url = '%s?id=%s' % (SUBS_API, mid)
@@ -443,23 +439,35 @@ class Spider(BaseSpider):
             if not u or not lang:
                 continue
             by_lang.setdefault(lang, []).append(item)
+        tracks = []
         fallback = None
         attempts = 0
-        for lang in SUB_LANG_PRIORITY:
-            items = by_lang.get(lang)
-            if not items:
-                continue
-            items = sorted(items, key=lambda it: 0 if it.get('isTrusted') else 1)
-            for item in items[:3]:
-                u = item.get('url') or item.get('file')
-                if fallback is None:
-                    fallback = u
-                if attempts:
-                    time.sleep(0.8)  # the download host dislikes bursts
-                attempts += 1
-                if self._subtitle_downloadable(u):
-                    return u
-        return fallback
+        for code, codes, label in SUB_TRACK_DEFS:
+            picked = None
+            for lang_code in codes:
+                items = by_lang.get(lang_code)
+                if not items:
+                    continue
+                items = sorted(items,
+                               key=lambda it: 0 if it.get('isTrusted') else 1)
+                for item in items[:3]:
+                    u = item.get('url') or item.get('file')
+                    if fallback is None:
+                        fallback = {'name': label, 'url': u, 'lang': code}
+                    if picked:
+                        break
+                    if attempts:
+                        time.sleep(0.8)  # the download host dislikes bursts
+                    attempts += 1
+                    if self._subtitle_downloadable(u):
+                        picked = {'name': label, 'url': u, 'lang': code}
+                if picked:
+                    break
+            if picked:
+                tracks.append(picked)
+        if not tracks and fallback is not None:
+            tracks.append(fallback)
+        return tracks
 
     # ---------- shared HLS handling ----------
     def _expand_hls(self, label, url, headers, height_hint=None, timeout=4,
@@ -526,7 +534,7 @@ class Spider(BaseSpider):
                         'height': v['height']})
         return out or single
 
-    def _options_result(self, options, headers, subt=None):
+    def _options_result(self, options, headers, subts=None):
         seen, uniq = set(), []
         for opt in options:
             if opt['url'] in seen:
@@ -544,8 +552,12 @@ class Spider(BaseSpider):
             for opt in uniq:
                 flat += [opt['name'], opt['url']]
             result['url'] = flat
-        if subt:
-            result['subt'] = subt
+        if subts:
+            # Yingxia reads the track list from "subs"
+            # ([{name, url, lang, format}]); "subt" keeps the first
+            # track for players that only know the single-track field.
+            result['subs'] = subts
+            result['subt'] = subts[0]['url']
         return result
 
     # ---------- Movy line ----------
@@ -746,87 +758,48 @@ class Spider(BaseSpider):
 
     def _movy_relay(self, mtype, mid, season, episode):
         """Preferred Movy path: ask our server to resolve and relay the
-        playlists (see MOVY_PLAY_API). -> (options, subt) on success,
-        (None, None) on any failure so the caller falls back to the
-        local resolution below. The returned subtitle was already
-        verified server-side, so no local subtitle search is needed."""
-        try:
-            url = '%s?type=%s&id=%s&s=%s&e=%s' % (MOVY_PLAY_API, mtype, mid,
-                                                  season, episode)
-            data = self._fetch_json(url, {'User-Agent': BROWSER_UA}, timeout=55)
-        except Exception:
-            return None, None
-        if not isinstance(data, dict) or not data.get('ok'):
-            return None, None
-        options = []
-        for opt in data.get('options') or []:
-            if isinstance(opt, dict) and opt.get('url'):
-                options.append({'name': opt.get('name') or 'Movy',
-                                'url': opt['url'],
-                                'height': opt.get('height')})
-        if not options:
-            return None, None
-        return options, data.get('subt')
-
-    def _movy_watch_url(self, mtype, mid, season, episode):
-        if mtype == 'tv':
-            return '%s/tv/%s' % (MOVY_SITE, mid)
-        return '%s/movie/%s' % (MOVY_SITE, mid)
-
-    # ---------- Catflix line ----------
-    def _cat_watch_url(self, mtype, mid, season, episode, slug='x'):
-        if mtype == 'tv':
-            return '%s/media/tmdb-tv-%s-%s/%s/%s' % (CAT_SITE, mid, slug, season, episode)
-        return '%s/media/tmdb-movie-%s-%s' % (CAT_SITE, mid, slug)
-
-    def _turbovid_resolve(self, embed_url):
-        """Classic TurboVid chain: embed page -> apkey/xxid -> juice_key ->
-        the_juice -> hex/XOR decrypt -> playlist URL. None on any failure."""
-        try:
-            page = self._fetch(embed_url, CAT_HEADERS, timeout=8)
-        except Exception:
-            return None
-        ap = re.search(r'const\s+apkey\s*=\s*"(.*?)"', page)
-        xx = re.search(r'const\s+xxid\s*=\s*"(.*?)"', page)
-        if not ap or not xx:
-            return None
-        origin = re.match(r'(https?://[^/]+)', embed_url).group(1)
-        headers = {'User-Agent': BROWSER_UA, 'Referer': embed_url}
-        try:
-            juice = self._fetch_json(origin + '/api/cucked/juice_key', headers,
-                                     timeout=8).get('juice')
-            if not juice:
-                return None
-            data = self._fetch_json(
-                origin + '/api/cucked/the_juice/?' + urlencode({ap.group(1): xx.group(1)}),
-                headers, timeout=8).get('data')
-            if not data:
-                return None
-        except Exception:
-            return None
-        playlist = _turbovid_decrypt(data, juice)
-        if not playlist or 'http' not in playlist:
-            return None
-        tv_headers = {'User-Agent': BROWSER_UA, 'Referer': origin + '/',
-                      'Origin': origin}
-        options = self._expand_hls('TurboVid', playlist, tv_headers)
-        return (options, tv_headers) if options else None
-
-    def _catflix_resolve(self, mtype, mid, season, episode):
-        """Best effort direct resolution -> (options, headers);
-        None -> caller falls back to parse=1 sniffing of the watch page
-        (the design's fallback)."""
-        base = self._cms_detail(('m' if mtype == 'movie' else 't') + mid)
-        slug = _slugify(base.get('vod_en') or base.get('vod_name') or '')
-        watch = self._cat_watch_url(mtype, mid, season, episode, slug)
-        try:
-            page = self._fetch(watch, CAT_HEADERS, timeout=8)
-        except Exception:
-            return None
-        m = re.search(r'(https?://[^"\'\s]*turbovid[^"\'\s]*)', page, re.I)
-        if m:
-            return self._turbovid_resolve(m.group(1).replace('&amp;', '&'))
-        return None
+        playlists (see MOVY_PLAY_API). -> (options, subts) on success,
+        (None, None) when both attempts fail so the caller falls back
+        to the local resolution below. Two attempts with a short
+        backoff: relay failures are usually transient (the server's
+        seed issuance is rate-limited per egress and recovers within
+        seconds, and a cold function instance warms up), and dropping
+        to the local chain too eagerly lands on streams whose CDNs
+        block the phone's proxy exit. The returned subtitle tracks
+        were already verified server-side, so no local subtitle
+        search is needed on this path."""
+        for attempt in range(2):
+            if attempt:
+                time.sleep(2)
+            try:
+                url = '%s?type=%s&id=%s&s=%s&e=%s' % (MOVY_PLAY_API, mtype, mid,
+                                                      season, episode)
+                data = self._fetch_json(url, {'User-Agent': BROWSER_UA},
+                                        timeout=40)
+            except Exception:
+                continue
+            if not isinstance(data, dict) or not data.get('ok'):
+                continue
+            options = []
+            for opt in data.get('options') or []:
+                if isinstance(opt, dict) and opt.get('url'):
+                    options.append({'name': opt.get('name') or 'Movy',
+                                    'url': opt['url'],
+                                    'height': opt.get('height')})
+            if not options:
+                continue
+            subts = []
+            for t in data.get('subts') or []:
+                if isinstance(t, dict) and t.get('url'):
+                    lang = t.get('lang') or ''
+                    subts.append({'name': t.get('name') or _sub_track_label(lang),
+                                  'url': t['url'], 'lang': lang})
+            if not subts and data.get('subt'):
+                lang = data.get('subtLang') or ''
+                subts = [{'name': _sub_track_label(lang), 'url': data['subt'],
+                          'lang': lang}]
+            return options, subts
+        return None, None
 
     # ---------- TVBox API: playback ----------
     def playerContent(self, flag, id, vipFlags):
@@ -836,49 +809,30 @@ class Spider(BaseSpider):
         mid = parts[2] if len(parts) > 2 else ''
         season = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 1
         episode = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 1
-        if kind not in ('cf', 'mv') or not mid.isdigit():
-            return {'parse': 1, 'playUrl': '', 'url': str(id),
-                    'header': {'User-Agent': BROWSER_UA}}
-        if kind == 'mv':
-            # Relay first (stable); local resolution and then sniffing
-            # remain as fallbacks, unchanged.
-            options, subt = self._movy_relay(mtype, mid, season, episode)
-            if options:
-                result = self._options_result(options, MOVY_STREAM_HEADERS, subt)
-                if result:
-                    return result
-            try:
-                options, payload_subs = self._movy_resolve(mtype, mid, season, episode)
-            except Exception:
-                options, payload_subs = [], []
-            subt = self._find_subtitle(mtype, mid, season, episode,
-                                       extra_lists=[payload_subs] if payload_subs else None)
-            if options:
-                result = self._options_result(options, MOVY_STREAM_HEADERS, subt)
-                if result:
-                    return result
-            return {'parse': 1, 'playUrl': '',
-                    'url': self._movy_watch_url(mtype, mid, season, episode),
-                    'header': {'User-Agent': BROWSER_UA, 'Referer': MOVY_SITE + '/'}}
-        # Catflix line
-        try:
-            resolved = self._catflix_resolve(mtype, mid, season, episode)
-        except Exception:
-            resolved = None
-        subt = self._find_subtitle(mtype, mid, season, episode)
-        if resolved:
-            options, play_headers = resolved
-            result = self._options_result(options, play_headers, subt)
+        # Explicit failure: an empty parse=0 result makes the app show
+        # its ordinary "no playable address" message. Nothing here ever
+        # returns a web page for sniffing (see the header comment).
+        fail = {'parse': 0, 'playUrl': '', 'url': ''}
+        if kind != 'mv' or not mid.isdigit():
+            return fail
+        # Relay first (with its own retry), local resolution last.
+        options, subts = self._movy_relay(mtype, mid, season, episode)
+        if options:
+            result = self._options_result(options, MOVY_STREAM_HEADERS, subts)
             if result:
                 return result
-        base = self._cms_detail(('m' if mtype == 'movie' else 't') + mid)
-        slug = _slugify(base.get('vod_en') or base.get('vod_name') or '')
-        result = {'parse': 1, 'playUrl': '',
-                  'url': self._cat_watch_url(mtype, mid, season, episode, slug),
-                  'header': {'User-Agent': BROWSER_UA, 'Referer': CAT_SITE + '/'}}
-        if subt:
-            result['subt'] = subt
-        return result
+        try:
+            options, payload_subs = self._movy_resolve(mtype, mid, season, episode)
+        except Exception:
+            options, payload_subs = [], []
+        if options:
+            subts = self._find_subtitles(
+                mtype, mid, season, episode,
+                extra_lists=[payload_subs] if payload_subs else None)
+            result = self._options_result(options, MOVY_STREAM_HEADERS, subts)
+            if result:
+                return result
+        return fail
 
     def isVideoFormat(self, url):
         return False
