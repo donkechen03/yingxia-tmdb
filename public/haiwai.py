@@ -20,9 +20,14 @@
 #     in seconds), while the local chain's streams too often sit on
 #     CDNs that block the phone's proxy exit.
 #   - Fallback is the local chain — seed + mvm1 decryption + the site's
-#     own server walk over its 13 original-audio servers (ported from
+#     own server walk over its main server registry (ported from
 #     the reference resolver in phuanh004/direct-streams-providers),
-#     sharing one seed across the whole walk (see _movy_ask).
+#     sharing one seed across the whole walk (see _movy_ask). v2.1:
+#     delhi/cancun joined the main walk (delhi returns language-named
+#     track variants on some titles — English presented as the
+#     original track, other languages labelled as dubs); munich/paris
+#     are dub lanes asked only when the main registry has nothing,
+#     their options labelled accordingly.
 #   - There is deliberately NO sniffing fallback: when both chains
 #     fail, playerContent returns an explicit empty parse=0 result so
 #     the app shows its ordinary failure message. Opening the Movy
@@ -82,12 +87,42 @@ MOVY_API_HEADERS = {'User-Agent': DESKTOP_UA, 'Origin': MOVY_SITE,
                     'Referer': MOVY_SITE + '/'}
 MOVY_STREAM_HEADERS = {'User-Agent': 'okhttp/4.12.0', 'Referer': MOVY_SITE + '/',
                        'Origin': MOVY_SITE}
-# The site's original-audio server registry, in the site's own order.
-MOVY_SERVERS = ['miami', 'boise', 'nashville', 'chicago', 'vegas', 'reno',
-                'oakland', 'seattle', 'phoenix', 'atlanta', 'portland',
-                'austin', 'dallas']
+# The site's main server registry: the 13 original-audio lanes in the
+# site's own order, with delhi/cancun inserted after boise (v2.1 —
+# same placement and reasoning as the server chain in lib/movy.js:
+# popular titles hit miami/boise first and are unaffected; the two
+# added lanes have top-tier hit rates and surface better sources for
+# titles the original registry only carries late, e.g. delhi's
+# tiered 1080p for Ramayana vs seattle's single adaptive list).
+MOVY_SERVERS = ['miami', 'boise', 'delhi', 'cancun', 'nashville',
+                'chicago', 'vegas', 'reno', 'oakland', 'seattle',
+                'phoenix', 'atlanta', 'portland', 'austin', 'dallas']
+# Dub lanes, asked only when the main registry has no sources at all:
+# (server id, dub language label used in option names). Munich serves
+# German dubs, paris French dubs (verified in the warehouse check);
+# both lanes' segments sit on workers.dev and rank last anyway.
+MOVY_DUB_SERVERS = [('munich', '德语'), ('paris', '法语')]
+# Delhi-style track variants: the sources' quality field carries a
+# language name instead of a resolution. Lowercase name ->
+# (code, Chinese label).
+TRACK_LANGS = {
+    'english': ('en', '英语'), 'hindi': ('hi', '印地语'),
+    'german': ('de', '德语'), 'french': ('fr', '法语'),
+    'spanish': ('es', '西班牙语'), 'ukrainian': ('uk', '乌克兰语'),
+    'russian': ('ru', '俄语'), 'italian': ('it', '意大利语'),
+    'portuguese': ('pt', '葡萄牙语'), 'arabic': ('ar', '阿拉伯语'),
+    'turkish': ('tr', '土耳其语'), 'korean': ('ko', '韩语'),
+    'japanese': ('ja', '日语'), 'tamil': ('ta', '泰米尔语'),
+    'telugu': ('te', '泰卢固语'), 'malayalam': ('ml', '马拉雅拉姆语'),
+    'kannada': ('kn', '卡纳达语'), 'bengali': ('bn', '孟加拉语'),
+    'punjabi': ('pa', '旁遮普语'), 'marathi': ('mr', '马拉地语'),
+}
 MOVY_BUDGET_S = 45
 MOVY_SEED_WINDOW_S = 7
+
+
+def _track_lang(quality):
+    return TRACK_LANGS.get(str(quality or '').strip().lower())
 
 # ---------------- Subtitles ----------------
 SUBS_API = 'https://subtitles.vidy.st/search'
@@ -471,14 +506,17 @@ class Spider(BaseSpider):
 
     # ---------- shared HLS handling ----------
     def _expand_hls(self, label, url, headers, height_hint=None, timeout=4,
-                    keep_master=False):
+                    keep_master=False, probe_hls=False):
         """One stream URL -> playback options. A master playlist is split
         into per-resolution options; a master with a separate audio
         rendition is returned whole; anything else stays a single option.
         keep_master=True (the sites' "Auto" entries) always returns the
-        master itself as one adaptive option, per the design."""
+        master itself as one adaptive option, per the design.
+        probe_hls=True (delhi-style short links with no .m3u8 suffix):
+        fetch the URL anyway and let the #EXTM3U check decide whether
+        it is a playlist."""
         single = [{'name': label, 'url': url, 'height': height_hint}]
-        if _classify_stream(url) != 'hls':
+        if _classify_stream(url) != 'hls' and not probe_hls:
             return single
         try:
             text = self._fetch(url, headers, timeout=timeout)
@@ -543,7 +581,10 @@ class Spider(BaseSpider):
             uniq.append(opt)
         if not uniq:
             return None
-        uniq.sort(key=lambda o: -(o.get('height') or 0))
+        # Original-audio options before dubs, height descending within
+        # each group (mirrors the server chain's ranking).
+        uniq.sort(key=lambda o: (1 if o.get('dub') else 0,
+                                 -(o.get('height') or 0)))
         result = {'parse': 0, 'playUrl': '', 'header': headers}
         if len(uniq) == 1:
             result['url'] = uniq[0]['url']
@@ -688,6 +729,76 @@ class Spider(BaseSpider):
             st['streak'] = 0
         return 'stale', None
 
+    def _movy_build_options(self, server, data, lane_dub=None):
+        """One server's decrypted payload -> playback options
+        [{'name', 'url', 'height', 'dub'}]. Mirrors buildOptions in
+        lib/movy.js: delhi-style language variants (quality field is
+        a language name) get a primary-track rule — English is the
+        primary track when present; a single language is the primary
+        (usually the original, e.g. Hindi for a Hindi film); several
+        non-English languages with no English means no primary and
+        all are labelled dubs. Non-primary variants are named with a
+        「（<语言>配音）」 suffix and flagged dub. lane_dub (the
+        munich/paris fallback lanes) marks every option of the lane
+        as a dub of that language. Language-variant URLs are usually
+        extensionless short links, so they are expanded with
+        probe_hls=True."""
+        server_label = server.capitalize()
+        jobs = []  # (label, url, kwargs, suffix, dub)
+        playlist = data.get('playlist')
+        if playlist and _classify_stream(playlist) != 'dash':
+            jobs.append(('%s Auto' % server_label, playlist,
+                         {'keep_master': True}, '', False))
+        srcs = [s for s in (data.get('sources') or [])
+                if isinstance(s, dict) and s.get('url')
+                and _classify_stream(s.get('url')) != 'dash']
+        langs = [_track_lang(s.get('quality')) for s in srcs]
+        codes = set(tl[0] for tl in langs if tl)
+        if 'en' in codes:
+            primary = {'en'}
+        elif len(codes) == 1:
+            primary = set(codes)
+        else:
+            primary = set()
+        for src, tl in zip(srcs, langs):
+            u = src.get('url')
+            suffix, dub = '', False
+            if tl and tl[0] not in primary:
+                suffix, dub = '（%s配音）' % tl[1], True
+            q_raw = str(src.get('quality') or '')
+            kwargs = {'probe_hls': bool(tl)}
+            if re.match(r'^\s*auto\s*$', q_raw, re.I):
+                jobs.append(('%s Auto' % server_label, u,
+                             dict(kwargs, keep_master=True), suffix, dub))
+                continue
+            qm = re.search(r'(\d{3,4})', q_raw)
+            if qm and not tl:
+                height = int(qm.group(1))
+                label = '%s %s' % (server_label, _height_label(height))
+                jobs.append((label, u, dict(kwargs, height_hint=height),
+                             suffix, dub))
+            elif re.search(r'4k|uhd', q_raw, re.I) and not tl:
+                jobs.append(('%s 4K' % server_label, u,
+                             dict(kwargs, height_hint=2160), suffix, dub))
+            else:
+                jobs.append((server_label, u, kwargs, suffix, dub))
+        options = []
+        for label, u, kwargs, suffix, dub in jobs:
+            for o in self._expand_hls(label, u, MOVY_STREAM_HEADERS,
+                                      **kwargs):
+                name = o['name']
+                if suffix and not name.endswith(suffix):
+                    name += suffix
+                options.append({'name': name, 'url': o['url'],
+                                'height': o.get('height'), 'dub': dub})
+        if lane_dub:
+            suffix = '（%s配音）' % lane_dub
+            for o in options:
+                if not o['name'].endswith(suffix):
+                    o['name'] += suffix
+                o['dub'] = True
+        return options
+
     def _movy_resolve(self, mtype, mid, season, episode):
         """-> (options, payload_subtitles) ; options empty on total failure."""
         started = time.time()
@@ -709,52 +820,60 @@ class Spider(BaseSpider):
         # Fresh shared-seed state for this walk (see _movy_ask).
         self._walk_seed = {'mid': mid, 'seed': None, 'answered': False,
                            'streak': 0}
-        found_server, found_data = None, None
+        chosen = None       # (options, data) with a non-dub option
+        dub_entry = None    # first all-dub (options, data), fallback
+        subs_data = None    # first payload carrying subtitles
+        rate_limited = False
+
+        def note_subs(data):
+            nonlocal subs_data
+            if (subs_data is None and isinstance(data, dict)
+                    and data.get('subtitles')):
+                subs_data = data
+
         for server in MOVY_SERVERS:
             if time.time() - started > MOVY_BUDGET_S:
                 break
             outcome, data = self._movy_ask(server, params, mid)
             if outcome == 'ratelimit':
+                rate_limited = True
                 break
-            if outcome == 'ok':
-                found_server, found_data = server, data
+            note_subs(data)
+            if outcome != 'ok':
+                continue
+            options = self._movy_build_options(server, data)
+            if not options:
+                continue
+            if any(not o.get('dub') for o in options):
+                chosen = (options, data)
                 break
-            if isinstance(data, dict) and data.get('subtitles') and found_data is None:
-                found_data = data  # keep payload subtitles even if empty
-        if not found_data:
-            return [], []
-        payload_subs = found_data.get('subtitles') or []
-        if not found_server:
-            return [], payload_subs
-        server_label = found_server.capitalize()
-        options = []
-        playlist = found_data.get('playlist')
-        if playlist and _classify_stream(playlist) != 'dash':
-            options.extend(self._expand_hls('%s Auto' % server_label, playlist,
-                                            MOVY_STREAM_HEADERS, keep_master=True))
-        for src in found_data.get('sources') or []:
-            if not isinstance(src, dict):
-                continue
-            u = src.get('url')
-            if not u or _classify_stream(u) == 'dash':
-                continue
-            q_raw = str(src.get('quality') or '')
-            if re.match(r'^\s*auto\s*$', q_raw, re.I):
-                options.extend(self._expand_hls('%s Auto' % server_label, u,
-                                                MOVY_STREAM_HEADERS, keep_master=True))
-                continue
-            qm = re.search(r'(\d{3,4})', q_raw)
-            if qm:
-                height = int(qm.group(1))
-                label = '%s %s' % (server_label, _height_label(height))
-                options.extend(self._expand_hls(label, u, MOVY_STREAM_HEADERS,
-                                                height_hint=height))
-            elif re.search(r'4k|uhd', q_raw, re.I):
-                options.extend(self._expand_hls('%s 4K' % server_label, u,
-                                                MOVY_STREAM_HEADERS, height_hint=2160))
-            else:
-                options.extend(self._expand_hls(server_label, u, MOVY_STREAM_HEADERS))
-        return options, payload_subs
+            if dub_entry is None:
+                dub_entry = (options, data)
+        if chosen is None and dub_entry is None and not rate_limited:
+            # Dub lanes last: only when the main registry has nothing.
+            for server, lang in MOVY_DUB_SERVERS:
+                if time.time() - started > MOVY_BUDGET_S:
+                    break
+                outcome, data = self._movy_ask(server, params, mid)
+                if outcome == 'ratelimit':
+                    break
+                note_subs(data)
+                if outcome != 'ok':
+                    continue
+                options = self._movy_build_options(server, data,
+                                                   lane_dub=lang)
+                if options:
+                    dub_entry = (options, data)
+                    break
+        entry = chosen or dub_entry
+        if entry is not None:
+            win_data = entry[1]
+            payload_subs = (win_data.get('subtitles')
+                            if isinstance(win_data, dict) else None)
+            if payload_subs is None:
+                payload_subs = (subs_data or {}).get('subtitles') or []
+            return entry[0], payload_subs
+        return [], (subs_data or {}).get('subtitles') or []
 
     def _movy_relay(self, mtype, mid, season, episode):
         """Preferred Movy path: ask our server to resolve and relay the
@@ -785,7 +904,8 @@ class Spider(BaseSpider):
                 if isinstance(opt, dict) and opt.get('url'):
                     options.append({'name': opt.get('name') or 'Movy',
                                     'url': opt['url'],
-                                    'height': opt.get('height')})
+                                    'height': opt.get('height'),
+                                    'dub': bool(opt.get('dub'))})
             if not options:
                 continue
             subts = []
